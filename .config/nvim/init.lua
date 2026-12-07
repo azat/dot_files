@@ -53,7 +53,12 @@ end
 statusline_context_hl()
 vim.api.nvim_create_autocmd('ColorScheme', { callback = statusline_context_hl })
 
-vim.opt.statusline = "%<%f %h%m%r %#StatusLineContext#%{v:lua.ts_statusline_context()}%*%=%-14.(%l,%c%V%) %P"
+local review = {}
+function _G.review_statusline()
+  return review.label and ('[review ' .. review.label .. '] ') or ''
+end
+
+vim.opt.statusline = "%<%f %h%m%r %{v:lua.review_statusline()}%#StatusLineContext#%{v:lua.ts_statusline_context()}%*%=%-14.(%l,%c%V%) %P"
 
 -- It is already in status line
 vim.opt.showmode = false
@@ -221,6 +226,207 @@ local function smart_switch()
   print("No alternative file found.")
 end
 vim.keymap.set('n', 'gh', smart_switch, { desc = 'Smart source/header or test file switch' })
+
+-- [[ Review of topic branches ]]
+--
+-- :Review [ref] pins merge-base(HEAD, ref) as the base for gitsigns (signs,
+-- hunk navigation, quickfix) and for the pickers below, :Review! resets it
+-- back to the index. Pickers start the review implicitly.
+local function git(args, cwd)
+  local res = vim.system(vim.list_extend({ 'git' }, args), { cwd = cwd, text = true }):wait()
+  if res.code ~= 0 then
+    return nil, vim.trim(res.stderr)
+  end
+  return vim.trim(res.stdout)
+end
+
+local function review_set(base, label)
+  review.base, review.label = base, label
+  require('gitsigns').change_base(base, true)
+  vim.cmd.redrawstatus { bang = true }
+end
+
+local function review_start(ref)
+  local dir, err = git({ 'rev-parse', '--show-toplevel' })
+  if not dir then
+    vim.notify(err, vim.log.levels.ERROR)
+    return
+  end
+  if not ref or ref == '' then
+    -- @{upstream} of a topic branch is usually the topic branch itself
+    for _, candidate in ipairs({ 'upstream/HEAD', 'upstream/master', 'upstream/main', 'origin/HEAD', 'origin/master', 'origin/main' }) do
+      if git({ 'rev-parse', '--verify', '--quiet', candidate .. '^{commit}' }, dir) then
+        ref = candidate
+        break
+      end
+    end
+    if not ref then
+      vim.notify('Review: no default base found, use :Review <ref>', vim.log.levels.ERROR)
+      return
+    end
+  end
+  local base
+  base, err = git({ 'merge-base', 'HEAD', ref }, dir)
+  if not base then
+    vim.notify('Review: ' .. (err ~= '' and err or 'no merge base with ' .. ref), vim.log.levels.ERROR)
+    return
+  end
+  review.dir, review.root = dir, base
+  review_set(base, ref)
+end
+
+local function review_reset()
+  review.dir, review.root = nil, nil
+  review_set(nil, nil)
+end
+
+local function review_base()
+  if not review.base then
+    review_start()
+  end
+  return review.base
+end
+
+-- diff --stat and the list of changed files at once
+local function review_files()
+  local base = review_base()
+  if not base then
+    return
+  end
+  local dir = review.dir
+  local diff = 'git diff --no-renames ' .. base
+  local actions = { ['ctrl-t'] = 'tab split', ['ctrl-x'] = 'split', ['ctrl-v'] = 'vsplit' }
+  vim.fn['fzf#run'](vim.fn['fzf#wrap']({
+    source = diff .. ' --numstat',
+    dir = dir,
+    ['sink*'] = function(lines)
+      local key = table.remove(lines, 1)
+      for _, line in ipairs(lines) do
+        local path = dir .. '/' .. line:match('^[^\t]*\t[^\t]*\t(.*)$')
+        -- Deleted files are only for the preview
+        if vim.uv.fs_stat(path) then
+          if actions[key] then
+            vim.cmd(actions[key])
+          end
+          vim.cmd.edit(vim.fn.fnameescape(vim.fn.fnamemodify(path, ':.')))
+        end
+      end
+    end,
+    options = {
+      '--multi', '--prompt', 'ReviewFiles> ',
+      '--header', git({ 'diff', '--shortstat', base }, dir) or '',
+      '--delimiter', '\t', '--nth', '3..',
+      '--expect', 'ctrl-t,ctrl-x,ctrl-v',
+      '--preview', diff .. ' --color=always -- {3}',
+    },
+  }))
+end
+
+local function review_grep(command, options, bang)
+  vim.fn['fzf#vim#grep'](
+    command,
+    vim.fn['fzf#vim#with_preview']({ dir = review.dir, options = options }),
+    bang and 1 or 0
+  )
+end
+
+local function review_grep_files(query, bang)
+  local base = review_base()
+  if not base then
+    return
+  end
+  review_grep(
+    'git diff -z --name-only --no-renames --diff-filter=d ' .. base
+      .. ' | xargs -0 -r git grep --line-number --color=always -e ' .. vim.fn['fzf#shellescape'](query) .. ' --',
+    { '--prompt', 'ReviewGrep> ' },
+    bang
+  )
+end
+
+-- The header of the file diff cannot be confused with the content, since the
+-- latter is always prefixed. Paths with spaces have a trailing tab.
+local review_added_awk = [[
+/^diff --git / { header = 1; next }
+header && /^\+\+\+ b\// { file = substr($0, 7); sub(/\t$/, "", file); next }
+/^@@ / { header = 0; match($0, /\+[0-9]+/); line = substr($0, RSTART + 1, RLENGTH - 1); next }
+!header && /^\+/ { print file ":" line++ ":" substr($0, 2) }
+]]
+
+local function review_grep_added(query, bang)
+  local base = review_base()
+  if not base then
+    return
+  end
+  review_grep(
+    'git -c core.quotePath=false diff -U0 --no-color --no-renames --diff-filter=d --src-prefix=a/ --dst-prefix=b/ ' .. base
+      .. ' | awk ' .. vim.fn['fzf#shellescape'](review_added_awk),
+    { '--prompt', 'ReviewAdded> ', '--query', query },
+    bang
+  )
+end
+
+-- Narrow the review down to the changes since the selected commit (inclusive)
+local function review_commits()
+  if not review_base() then
+    return
+  end
+  local dir = review.dir
+  vim.fn['fzf#run'](vim.fn['fzf#wrap']({
+    source = 'git log --reverse --oneline --color=always ' .. review.root .. '..HEAD',
+    dir = dir,
+    sink = function(line)
+      local commit = line:match('^%x+')
+      local base, err = git({ 'rev-parse', '--verify', commit .. '^' }, dir)
+      if not base then
+        vim.notify('Review: ' .. err, vim.log.levels.ERROR)
+        return
+      end
+      review_set(base, commit .. '^')
+    end,
+    options = {
+      '--ansi', '--no-sort', '--prompt', 'ReviewCommits> ',
+      '--preview', 'git show --stat --patch --color=always {1}',
+    },
+  }))
+end
+
+vim.api.nvim_create_user_command('Review', function(opts)
+  if opts.bang then
+    review_reset()
+  else
+    review_start(opts.args)
+  end
+end, {
+  bang = true,
+  nargs = '?',
+  complete = function(lead)
+    local refs = git({ 'for-each-ref', '--format=%(refname:short)', 'refs/heads', 'refs/remotes', 'refs/tags' }) or ''
+    return vim.tbl_filter(function(ref)
+      return vim.startswith(ref, lead)
+    end, vim.split(refs, '\n', { trimempty = true }))
+  end,
+})
+vim.api.nvim_create_user_command('ReviewFiles', review_files, {})
+vim.api.nvim_create_user_command('ReviewGrep', function(opts)
+  review_grep_files(#opts.fargs > 0 and opts.args or vim.fn.expand('<cword>'), opts.bang)
+end, { bang = true, nargs = '*' })
+vim.api.nvim_create_user_command('ReviewAdded', function(opts)
+  review_grep_added(opts.args, opts.bang)
+end, { bang = true, nargs = '*' })
+vim.api.nvim_create_user_command('ReviewCommits', review_commits, {})
+
+vim.keymap.set('n', '<leader>gr', '<cmd>Review<CR>', { desc = 'Review: start against default base' })
+vim.keymap.set('n', '<leader>gb', ':Review ', { desc = 'Review: start against a ref' })
+vim.keymap.set('n', '<leader>gR', '<cmd>Review!<CR>', { desc = 'Review: reset' })
+vim.keymap.set('n', '<leader>gf', '<cmd>ReviewFiles<CR>', { desc = 'Review: changed files' })
+vim.keymap.set('n', '<leader>gg', '<cmd>ReviewGrep<CR>', { desc = 'Review: grep current word in changed files' })
+vim.keymap.set('n', '<leader>ga', '<cmd>ReviewAdded<CR>', { desc = 'Review: search added lines' })
+vim.keymap.set('n', '<leader>gc', '<cmd>ReviewCommits<CR>', { desc = 'Review: narrow down to commit' })
+vim.keymap.set('n', '<leader>gq', function()
+  if review_base() then
+    require('gitsigns').setqflist('all')
+  end
+end, { desc = 'Review: hunks to quickfix' })
 
 
 
@@ -885,6 +1091,24 @@ require('lazy').setup({
         topdelete = { text = '‾' },
         changedelete = { text = '~' },
       },
+      on_attach = function(buf)
+        local gitsigns = require('gitsigns')
+        local function map(keys, func, desc)
+          vim.keymap.set('n', keys, func, { buffer = buf, desc = 'Git: ' .. desc })
+        end
+        local function nav(key, direction)
+          map(key, function()
+            if vim.wo.diff then
+              vim.cmd.normal { key, bang = true }
+            else
+              gitsigns.nav_hunk(direction)
+            end
+          end, direction .. ' hunk')
+        end
+        nav(']c', 'next')
+        nav('[c', 'prev')
+        map('<leader>gp', gitsigns.preview_hunk_inline, 'Preview hunk')
+      end,
     },
   },
 
