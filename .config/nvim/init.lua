@@ -150,7 +150,7 @@ vim.keymap.set('n', '<leader>B', '<cmd>Gitsigns blame<CR>', { desc = 'Git blame'
 vim.keymap.set('n', '<F1>', '<cmd>setlocal spell!<CR>', { desc = 'Enable spell check' })
 vim.keymap.set('i', '<F1>', '<cmd>setlocal spell!<CR>', { desc = 'Enable spell check' })
 -- Clear highlights on search when pressing <Esc> in normal mode
-vim.keymap.set('n', '<Esc>', '<cmd>nohlsearch<CR>')
+vim.keymap.set('n', '<Esc>', '<cmd>nohlsearch<CR>', { desc = 'Clear search highlight' })
 
 vim.keymap.set('n', 'Q', vim.diagnostic.setloclist, { desc = 'Open diagnostic [Q]uickfix list' })
 vim.keymap.set('n', ']d', vim.diagnostic.goto_next, { desc = "Go to next diagnostic" })
@@ -166,10 +166,10 @@ vim.keymap.set('n', '<leader>n', function()
   end
 end, { desc = 'Toggle line number and sign column' })
 -- Keep visual selection after indenting
-vim.keymap.set("v", "<", "<gv", { noremap = true, silent = true })
-vim.keymap.set("v", ">", ">gv", { noremap = true, silent = true })
+vim.keymap.set("v", "<", "<gv", { noremap = true, silent = true, desc = 'Dedent and keep selection' })
+vim.keymap.set("v", ">", ">gv", { noremap = true, silent = true, desc = 'Indent and keep selection' })
 
-vim.keymap.set('n', '<C-w><C-w>', '<C-w><C-p>', { noremap = true, silent = true })
+vim.keymap.set('n', '<C-w><C-w>', '<C-w><C-p>', { noremap = true, silent = true, desc = 'Go to previous window' })
 
 
 -- Disable mouse by default
@@ -397,6 +397,7 @@ vim.api.nvim_create_user_command('Review', function(opts)
     review_start(opts.args)
   end
 end, {
+  desc = 'Review: start against [ref] (default base if omitted), ! to reset',
   bang = true,
   nargs = '?',
   complete = function(lead)
@@ -406,14 +407,14 @@ end, {
     end, vim.split(refs, '\n', { trimempty = true }))
   end,
 })
-vim.api.nvim_create_user_command('ReviewFiles', review_files, {})
+vim.api.nvim_create_user_command('ReviewFiles', review_files, { desc = 'Review: changed files' })
 vim.api.nvim_create_user_command('ReviewGrep', function(opts)
   review_grep_files(#opts.fargs > 0 and opts.args or vim.fn.expand('<cword>'), opts.bang)
-end, { bang = true, nargs = '*' })
+end, { desc = 'Review: grep [pattern] (default current word) in changed files', bang = true, nargs = '*' })
 vim.api.nvim_create_user_command('ReviewAdded', function(opts)
   review_grep_added(opts.args, opts.bang)
-end, { bang = true, nargs = '*' })
-vim.api.nvim_create_user_command('ReviewCommits', review_commits, {})
+end, { desc = 'Review: search added lines', bang = true, nargs = '*' })
+vim.api.nvim_create_user_command('ReviewCommits', review_commits, { desc = 'Review: narrow down to commit' })
 
 vim.keymap.set('n', '<leader>gr', '<cmd>Review<CR>', { desc = 'Review: start against default base' })
 vim.keymap.set('n', '<leader>gb', ':Review ', { desc = 'Review: start against a ref' })
@@ -482,6 +483,7 @@ require('lazy').setup({
           opts.bang and 1 or 0
         )
       end, {
+        desc = 'git grep [pattern] (default current word)',
         bang = true,
         nargs = "*"
       })
@@ -558,14 +560,71 @@ require('lazy').setup({
 
       -- See `:help telescope.builtin`
       local builtin = require 'telescope.builtin'
-      vim.keymap.set('n', 'sk', builtin.keymaps, { desc = '[S]earch [K]eymaps' })
+      -- builtin.keymaps plus user commands, to have one place to look things up
+      local function search_keymaps_and_commands()
+        local utils = require('telescope.utils')
+        local actions = require('telescope.actions')
+        local results, seen, width_lhs = {}, {}, 0
+        local function add(entry)
+          table.insert(results, entry)
+          width_lhs = math.max(width_lhs, #utils.display_termcodes(entry.lhs))
+        end
+        for _, mode in ipairs({ 'n', 'i', 'c', 'x' }) do
+          for _, keymaps in ipairs({ vim.api.nvim_get_keymap(mode), vim.api.nvim_buf_get_keymap(0, mode) }) do
+            for _, keymap in ipairs(keymaps) do
+              local key = keymap.buffer .. keymap.mode .. keymap.lhs
+              if not seen[key] then
+                seen[key] = true
+                add(keymap)
+              end
+            end
+          end
+        end
+        for _, commands in ipairs({ vim.api.nvim_get_commands({}), vim.api.nvim_buf_get_commands(0, {}) }) do
+          for name, command in pairs(commands) do
+            if type(name) == 'string' then
+              -- Shaped as a keymap to reuse the entry maker
+              add({ mode = ':', lhs = name, desc = command.definition, noremap = 0, buffer = 0, command = command })
+            end
+          end
+        end
+
+        local opts = { width_lhs = width_lhs + 1 }
+        require('telescope.pickers').new(opts, {
+          prompt_title = 'Key Maps and Commands',
+          finder = require('telescope.finders').new_table {
+            results = results,
+            entry_maker = require('telescope.make_entry').gen_from_keymaps(opts),
+          },
+          sorter = require('telescope.config').values.generic_sorter(opts),
+          attach_mappings = function(prompt_bufnr)
+            actions.select_default:replace(function()
+              local selection = require('telescope.actions.state').get_selected_entry()
+              if not selection then
+                return
+              end
+              local value = selection.value
+              actions.close(prompt_bufnr)
+              if value.command then
+                vim.cmd.stopinsert()
+                local keys = ':' .. value.lhs .. (value.command.nargs == '0' and '<CR>' or ' ')
+                vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(keys, true, false, true), 'nt', false)
+              else
+                vim.api.nvim_feedkeys(vim.api.nvim_replace_termcodes(value.lhs, true, false, true), 't', true)
+              end
+            end)
+            return true
+          end,
+        }):find()
+      end
+      vim.keymap.set('n', 'sk', search_keymaps_and_commands, { desc = '[S]earch [K]eymaps and commands' })
       vim.keymap.set('n', 'ss', builtin.builtin, { desc = '[S]earch [S]elect Telescope' })
       vim.keymap.set('n', 'sg', builtin.live_grep, { desc = '[S]earch by [G]rep' })
       vim.keymap.set('n', 'sd', builtin.diagnostics, { desc = '[S]earch [D]iagnostics' })
       vim.keymap.set('n', 'sr', builtin.resume, { desc = '[S]earch [R]esume' })
       vim.keymap.set('n', 's.', builtin.oldfiles, { desc = '[S]earch Recent Files ("." for repeat)' })
       vim.keymap.set('n', 'sb', function() builtin.buffers({ sort_lastused = true, ignore_current_buffer = false }) end, { desc = '[ ] Find existing buffers' })
-      vim.keymap.set('n', '<leader><leader>', builtin.keymaps, { desc = '[S]earch [K]eymaps' })
+      vim.keymap.set('n', '<leader><leader>', search_keymaps_and_commands, { desc = '[S]earch [K]eymaps and commands' })
 
       -- Slightly advanced example of overriding default behavior and theme
       vim.keymap.set('n', '<leader>/', function()
