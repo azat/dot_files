@@ -322,6 +322,48 @@ local function review_files()
   }))
 end
 
+-- The same as review_files(), but as a persistent list (quickfix), each file
+-- points to its first hunk
+local function review_list(vertical)
+  local base = review_base()
+  if not base then
+    return
+  end
+  local dir = review.dir
+  local diff = { '-c', 'core.quotePath=false', 'diff', '--no-renames' }
+
+  local first_hunk, file, header = {}, nil, false
+  local patch = git(vim.list_extend(vim.list_slice(diff), { '-U0', '--no-color', '--diff-filter=d', '--src-prefix=a/', '--dst-prefix=b/', base }), dir) or ''
+  for line in vim.gsplit(patch, '\n', { plain = true }) do
+    if vim.startswith(line, 'diff --git ') then
+      header = true
+    elseif header and vim.startswith(line, '+++ b/') then
+      file = line:sub(7):gsub('\t$', '')
+    elseif header and vim.startswith(line, '@@ ') then
+      first_hunk[file] = tonumber(line:match('^@@ %S+ %+(%d+)'))
+      header = false
+    end
+  end
+
+  local items = {}
+  local numstat = git(vim.list_extend(vim.list_slice(diff), { '--numstat', base }), dir) or ''
+  for line in vim.gsplit(numstat, '\n', { plain = true, trimempty = true }) do
+    local added, deleted, path = line:match('^(%S+)\t(%S+)\t(.*)$')
+    local stat = added == '-' and 'binary' or ('+' .. added .. ' -' .. deleted)
+    if vim.uv.fs_stat(dir .. '/' .. path) then
+      table.insert(items, { filename = dir .. '/' .. path, lnum = math.max(first_hunk[path] or 1, 1), text = stat })
+    else
+      table.insert(items, { text = path .. ' (deleted) ' .. stat })
+    end
+  end
+
+  vim.fn.setqflist({}, ' ', {
+    title = 'Review ' .. review.label .. ': ' .. (git({ 'diff', '--shortstat', base }, dir) or ''),
+    items = items,
+  })
+  vim.cmd(vertical and 'vertical copen 60' or 'copen')
+end
+
 local function review_grep(command, options, bang)
   vim.fn['fzf#vim#grep'](
     command,
@@ -408,6 +450,9 @@ end, {
   end,
 })
 vim.api.nvim_create_user_command('ReviewFiles', review_files, { desc = 'Review: changed files' })
+vim.api.nvim_create_user_command('ReviewList', function(opts)
+  review_list(opts.smods.vertical)
+end, { desc = 'Review: changed files in quickfix (:vertical for a side panel)' })
 vim.api.nvim_create_user_command('ReviewGrep', function(opts)
   review_grep_files(#opts.fargs > 0 and opts.args or vim.fn.expand('<cword>'), opts.bang)
 end, { desc = 'Review: grep [pattern] (default current word) in changed files', bang = true, nargs = '*' })
@@ -420,6 +465,8 @@ vim.keymap.set('n', '<leader>gr', '<cmd>Review<CR>', { desc = 'Review: start aga
 vim.keymap.set('n', '<leader>gb', ':Review ', { desc = 'Review: start against a ref' })
 vim.keymap.set('n', '<leader>gR', '<cmd>Review!<CR>', { desc = 'Review: reset' })
 vim.keymap.set('n', '<leader>gf', '<cmd>ReviewFiles<CR>', { desc = 'Review: changed files' })
+vim.keymap.set('n', '<leader>gl', '<cmd>ReviewList<CR>', { desc = 'Review: changed files in quickfix' })
+vim.keymap.set('n', '<leader>gL', '<cmd>vertical ReviewList<CR>', { desc = 'Review: changed files in vertical quickfix' })
 vim.keymap.set('n', '<leader>gg', '<cmd>ReviewGrep<CR>', { desc = 'Review: grep current word in changed files' })
 vim.keymap.set('n', '<leader>ga', '<cmd>ReviewAdded<CR>', { desc = 'Review: search added lines' })
 vim.keymap.set('n', '<leader>gc', '<cmd>ReviewCommits<CR>', { desc = 'Review: narrow down to commit' })
