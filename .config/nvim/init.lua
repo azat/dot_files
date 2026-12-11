@@ -395,6 +395,46 @@ local function review_list_hunks()
   review_quickfix(#items .. ' hunks', items)
 end
 
+-- Side-by-side diff of the current file (toggle). Once narrowed down to a
+-- commit both sides are revisions, so it is opened in a separate tab.
+local function review_diff()
+  if vim.t.review_diff then
+    vim.cmd.tabclose()
+    return
+  end
+  local closed = false
+  for _, win in ipairs(vim.api.nvim_tabpage_list_wins(0)) do
+    if vim.startswith(vim.api.nvim_buf_get_name(vim.api.nvim_win_get_buf(win)), 'gitsigns://') then
+      vim.api.nvim_win_close(win, false)
+      closed = true
+    end
+  end
+  if closed or not review_range() then
+    return
+  end
+
+  local gitsigns = require('gitsigns')
+  local base, head = review.base, review.head
+  if not head then
+    gitsigns.diffthis(base, { vertical = true })
+    return
+  end
+  gitsigns.show(head .. ':%', { open = 'tabnew' }, function(err)
+    if not err then
+      vim.t.review_diff = true
+      gitsigns.diffthis(base, { vertical = true })
+    end
+  end)
+end
+
+-- File tree with side-by-side diffs for the whole review
+local function review_panel()
+  local range = review_range()
+  if range then
+    require('gitsigns').diff(table.concat(range, '..'))
+  end
+end
+
 local function review_grep(command, options, bang)
   vim.fn['fzf#vim#grep'](
     command,
@@ -484,6 +524,8 @@ vim.api.nvim_create_user_command('ReviewFiles', review_files, { desc = 'Review: 
 vim.api.nvim_create_user_command('ReviewList', function(opts)
   review_list(opts.smods.vertical)
 end, { desc = 'Review: changed files in quickfix (:vertical for a side panel)' })
+vim.api.nvim_create_user_command('ReviewDiff', review_diff, { desc = 'Review: side-by-side diff of the current file (toggle)' })
+vim.api.nvim_create_user_command('ReviewPanel', review_panel, { desc = 'Review: file tree with side-by-side diffs' })
 vim.api.nvim_create_user_command('ReviewGrep', function(opts)
   review_grep_files(#opts.fargs > 0 and opts.args or vim.fn.expand('<cword>'), opts.bang)
 end, { desc = 'Review: grep [pattern] (default current word) in changed files', bang = true, nargs = '*' })
@@ -498,6 +540,8 @@ vim.keymap.set('n', '<leader>gR', '<cmd>Review!<CR>', { desc = 'Review: reset' }
 vim.keymap.set('n', '<leader>gf', '<cmd>ReviewFiles<CR>', { desc = 'Review: changed files' })
 vim.keymap.set('n', '<leader>gl', '<cmd>ReviewList<CR>', { desc = 'Review: changed files in quickfix' })
 vim.keymap.set('n', '<leader>gL', '<cmd>vertical ReviewList<CR>', { desc = 'Review: changed files in vertical quickfix' })
+vim.keymap.set('n', '<leader>gd', '<cmd>ReviewDiff<CR>', { desc = 'Review: side-by-side diff of the current file (toggle)' })
+vim.keymap.set('n', '<leader>gD', '<cmd>ReviewPanel<CR>', { desc = 'Review: file tree with side-by-side diffs' })
 vim.keymap.set('n', '<leader>gg', '<cmd>ReviewGrep<CR>', { desc = 'Review: grep current word in changed files' })
 vim.keymap.set('n', '<leader>ga', '<cmd>ReviewAdded<CR>', { desc = 'Review: search added lines' })
 vim.keymap.set('n', '<leader>gc', '<cmd>ReviewCommits<CR>', { desc = 'Review: narrow down to commit' })
