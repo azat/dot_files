@@ -395,8 +395,18 @@ local function review_list_hunks()
   review_quickfix(#items .. ' hunks', items)
 end
 
--- Side-by-side diff of the current file (toggle). Once narrowed down to a
--- commit both sides are revisions, so it is opened in a separate tab.
+-- Revision buffers are not files (no LSP), so the worktree is preferred for
+-- the right side of the diff. Once narrowed down to a commit this is possible
+-- only if the files have not been changed since.
+local function review_head_in_worktree(paths)
+  if not review.head then
+    return true
+  end
+  return git(vim.list_extend({ '--literal-pathspecs', 'diff', '--quiet', review.head, '--' }, paths), review.dir) ~= nil
+end
+
+-- Side-by-side diff of the current file (toggle). If both sides have to be
+-- revisions it is opened in a separate tab.
 local function review_diff()
   if vim.t.review_diff then
     vim.cmd.tabclose()
@@ -415,7 +425,7 @@ local function review_diff()
 
   local gitsigns = require('gitsigns')
   local base, head = review.base, review.head
-  if not head then
+  if review_head_in_worktree({ vim.api.nvim_buf_get_name(0) }) then
     gitsigns.diffthis(base, { vertical = true })
     return
   end
@@ -430,9 +440,23 @@ end
 -- File tree with side-by-side diffs for the whole review
 local function review_panel()
   local range = review_range()
-  if range then
-    require('gitsigns').diff(table.concat(range, '..'))
+  if not range then
+    return
   end
+  local gitsigns = require('gitsigns')
+  if review.head then
+    local files = vim.split(
+      git(vim.list_extend({ 'diff', '-z', '--name-only', '--no-renames' }, range), review.dir) or '',
+      '\0', { trimempty = true }
+    )
+    if #files > 0 and review_head_in_worktree(files) then
+      gitsigns.diff(review.base, vim.tbl_map(function(file)
+        return ':(top,literal)' .. file
+      end, files))
+      return
+    end
+  end
+  gitsigns.diff(table.concat(range, '..'))
 end
 
 local function review_grep(command, options, bang)
