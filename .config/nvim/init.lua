@@ -1255,4 +1255,6 @@ require('lazy').setup({
   },
 })
 
+vim.keymap.set('n', '<leader>U', '<cmd>Lazy sync<CR><cmd>MasonToolsUpdate<CR>', { desc = 'Update plugins (Lazy sync) and mason tools' })
+
 -- vim: ts=2 sts=2 sw=2 et
