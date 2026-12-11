@@ -1,9 +1,7 @@
 -- [[ Setting options ]]
--- See `:help vim.opt`
 
 -- TODO:
 -- - strict bindings for go to next error/todo/... (:Telescope jumplist)
--- - s/kickstart/sensible/
 -- - move shortcuts to where plugin is initialized
 
 vim.g.mapleader = '\\'
@@ -12,35 +10,45 @@ vim.g.maplocalleader = '\\'
 vim.opt.guicursor = ""
 vim.opt.number = true
 vim.opt.fileencodings = "default"
-vim.opt.encoding = "utf8"
 vim.opt.langmap = "ФИСВУАПРШОЛДЬТЩЗЙКЫЕГМЦЧНЯЖ;ABCDEFGHIJKLMNOPQRSTUVWXYZ:,фисвуапршолдьтщзйкыегмцчня;abcdefghijklmnopqrstuvwxyz"
 vim.opt.textwidth = 0
-vim.opt.hlsearch = true
-vim.opt.incsearch = true
 vim.opt.fileformat = "unix"
-vim.opt.wildmenu = true
-vim.opt.laststatus = 2
 vim.opt.updatetime = 250
 
--- Current namespace/class/function (treesitter-based, no extra plugins)
+-- Current namespace/class/function
+local ts_context_types = { 'namespace', 'class', 'struct', 'impl_item', 'mod_item', 'function', 'method' }
+-- The first line of the node is the whole signature, keep only the name
+local function ts_context_name(node)
+  local row, col = node:start()
+  local line = vim.api.nvim_buf_get_lines(0, row, row + 1, false)[1] or ''
+  return (vim.trim(line:sub(col + 1))
+    :gsub('%(.*$', '')      -- arguments
+    :gsub('%s:[^:].*$', '') -- base classes (but not Foo::bar)
+    :gsub('[%s{]+$', '')
+    :gsub('^.*[%s%*&]', '') -- return type, keywords
+  )
+end
 function _G.ts_statusline_context()
-  local ok, ts_statusline = pcall(require, 'nvim-treesitter.statusline')
+  local ok, node = pcall(vim.treesitter.get_node)
   if not ok then
     return ''
   end
-  return ts_statusline.statusline {
-    indicator_size = 80,
-    type_patterns = { 'namespace', 'class', 'struct', 'impl_item', 'mod_item', 'function', 'method' },
-    -- The node text is the whole signature, keep only the name
-    transform_fn = function(line)
-      return (line
-        :gsub('%(.*$', '')      -- arguments
-        :gsub('%s:[^:].*$', '') -- base classes (but not Foo::bar)
-        :gsub('[%s{]+$', '')
-        :gsub('^.*[%s%*&]', '') -- return type, keywords
-      )
-    end,
-  } or ''
+  local names = {}
+  while node do
+    local type = node:type()
+    for _, pattern in ipairs(ts_context_types) do
+      if type:find(pattern) then
+        local name = ts_context_name(node)
+        if name ~= '' then
+          table.insert(names, 1, name)
+        end
+        break
+      end
+    end
+    node = node:parent()
+  end
+  local context = table.concat(names, ' -> ')
+  return #context > 80 and '...' .. context:sub(-80) or context
 end
 
 -- Statusline colors have to be derived from the active colorscheme:
@@ -64,7 +72,6 @@ vim.opt.statusline = "%<%f %h%m%r %{v:lua.review_statusline()}%#StatusLineContex
 vim.opt.showmode = false
 -- vim.opt.wildcharm = "<Tab>"
 -- vim.opt.splitbelow = true
-vim.g.have_nerd_font = true
 
 vim.opt.list = true
 vim.opt.listchars = { tab = '» ', trail = '·', nbsp = '␣' }
@@ -88,18 +95,11 @@ vim.opt.wildignore:append({
   "*.pyc", "*.whl"
 })
 
--- autoread/autowrite
 vim.opt.autowrite = true
-vim.opt.autoread = true
 vim.cmd([[
   autocmd FocusGained,BufEnter,CursorHold,CursorHoldI,VimResume * if mode() != 'c' | checktime | endif
 ]])
-vim.opt.hidden = true
 vim.g.editorconfig = false
-
-if vim.fn.exists('+pastetoggle') == 1 then
-  vim.opt.pastetoggle = '<leader>p'
-end
 
 -- FIXME: move to the TS section
 vim.wo.foldmethod = 'expr'
@@ -107,7 +107,6 @@ vim.wo.foldexpr = 'v:lua.vim.treesitter.foldexpr()'
 vim.opt.foldlevel = 1000
 
 -- [[ Basic Keymaps ]]
---  See `:help vim.keymap.set()`
 
 vim.keymap.set('n', '<leader>q', '<cmd>q<CR>', { desc = 'Quit' })
 -- `:bdelete` closes the window unless it is the only one (e.g. with a terminal
@@ -153,8 +152,6 @@ vim.keymap.set('i', '<F1>', '<cmd>setlocal spell!<CR>', { desc = 'Enable spell c
 vim.keymap.set('n', '<Esc>', '<cmd>nohlsearch<CR>', { desc = 'Clear search highlight' })
 
 vim.keymap.set('n', 'Q', vim.diagnostic.setloclist, { desc = 'Open diagnostic [Q]uickfix list' })
-vim.keymap.set('n', ']d', vim.diagnostic.goto_next, { desc = "Go to next diagnostic" })
-vim.keymap.set('n', '[d', vim.diagnostic.goto_prev, { desc = "Go to previous diagnostic" })
 
 vim.keymap.set('t', '<Esc><Esc>', '<C-\\><C-n>', { desc = 'Exit terminal mode' })
 vim.keymap.set('n', '<leader>n', function()
@@ -175,8 +172,7 @@ vim.keymap.set('n', '<C-w><C-w>', '<C-w><C-p>', { noremap = true, silent = true,
 -- Disable mouse by default
 vim.opt.mouse = ""
 vim.keymap.set('n', '<leader>m', function()
-  local current = tostring(vim.api.nvim_get_option("mouse"))
-  if current == "" then
+  if vim.o.mouse == "" then
     vim.opt.mouse = "a"
     print("Mouse enabled")
   else
@@ -190,7 +186,7 @@ local function smart_switch()
   local fname = vim.api.nvim_buf_get_name(0)
 
   if ft == 'c' or ft == 'cpp' or ft == 'objc' or ft == 'objcpp' then
-    vim.cmd('ClangdSwitchSourceHeader')
+    vim.cmd('LspClangdSwitchSourceHeader')
     return
   end
 
@@ -512,13 +508,13 @@ vim.keymap.set('n', '<leader>gq', review_list_hunks, { desc = 'Review: hunks to 
 -- [[ Install `lazy.nvim` plugin manager ]]
 --    See `:help lazy.nvim.txt` or https://github.com/folke/lazy.nvim for more info
 local lazypath = vim.fn.stdpath 'data' .. '/lazy/lazy.nvim'
-if not (vim.uv or vim.loop).fs_stat(lazypath) then
+if not vim.uv.fs_stat(lazypath) then
   local lazyrepo = 'https://github.com/folke/lazy.nvim.git'
   local out = vim.fn.system { 'git', 'clone', '--filter=blob:none', '--branch=stable', lazyrepo, lazypath }
   if vim.v.shell_error ~= 0 then
     error('Error cloning lazy.nvim:\n' .. out)
   end
-end ---@diagnostic disable-next-line: undefined-field
+end
 vim.opt.rtp:prepend(lazypath)
 
 require('lazy').setup({
@@ -565,7 +561,7 @@ require('lazy').setup({
         bang = true,
         nargs = "*"
       })
-      vim.keymap.set('n', '<S-F>', ':GGrep<CR>', { desc = '[S]earch current [W]ord' })
+      vim.keymap.set('n', '<S-F>', ':GGrep<CR>', { desc = 'git grep current word' })
       -- :Buffers hardcodes its sink, so wrap it to add ctrl-d (delete selected buffers)
       local buffer_actions = { ['ctrl-t'] = 'tab split', ['ctrl-x'] = 'split', ['ctrl-v'] = 'vsplit' }
       local function pick_buffer()
@@ -600,10 +596,10 @@ require('lazy').setup({
   { -- Fuzzy Finder (files, lsp, etc)
     'nvim-telescope/telescope.nvim',
     event = 'VimEnter',
-    branch = '0.2.2',
+    tag = 'v0.2.2',
     dependencies = {
       'nvim-lua/plenary.nvim',
-      { -- If encountering errors, see telescope-fzf-native README for installation instructions
+      {
         'nvim-telescope/telescope-fzf-native.nvim',
         build = 'make',
         cond = function()
@@ -632,11 +628,9 @@ require('lazy').setup({
         },
       }
 
-      -- Enable Telescope extensions if they are installed
       pcall(require('telescope').load_extension, 'fzf')
       pcall(require('telescope').load_extension, 'ui-select')
 
-      -- See `:help telescope.builtin`
       local builtin = require 'telescope.builtin'
       -- builtin.keymaps plus user commands, to have one place to look things up
       local function search_keymaps_and_commands()
@@ -701,20 +695,16 @@ require('lazy').setup({
       vim.keymap.set('n', 'sd', builtin.diagnostics, { desc = '[S]earch [D]iagnostics' })
       vim.keymap.set('n', 'sr', builtin.resume, { desc = '[S]earch [R]esume' })
       vim.keymap.set('n', 's.', builtin.oldfiles, { desc = '[S]earch Recent Files ("." for repeat)' })
-      vim.keymap.set('n', 'sb', function() builtin.buffers({ sort_lastused = true, ignore_current_buffer = false }) end, { desc = '[ ] Find existing buffers' })
+      vim.keymap.set('n', 'sb', function() builtin.buffers({ sort_lastused = true, ignore_current_buffer = false }) end, { desc = '[S]earch [B]uffers' })
       vim.keymap.set('n', '<leader><leader>', search_keymaps_and_commands, { desc = '[S]earch [K]eymaps and commands' })
 
-      -- Slightly advanced example of overriding default behavior and theme
       vim.keymap.set('n', '<leader>/', function()
-        -- You can pass additional configuration to Telescope to change the theme, layout, etc.
         builtin.current_buffer_fuzzy_find(require('telescope.themes').get_dropdown {
           winblend = 10,
           previewer = false,
         })
       end, { desc = '[/] Fuzzily search in current buffer' })
 
-      -- It's also possible to pass additional configuration options.
-      --  See `:help telescope.builtin.live_grep()` for information about particular keys
       vim.keymap.set('n', '<leader>s/', function()
         builtin.live_grep {
           grep_open_files = true,
@@ -724,9 +714,7 @@ require('lazy').setup({
     end,
   },
   {
-    -- Main LSP Configuration
     'neovim/nvim-lspconfig',
-    version = 'v1.*',
     dependencies = {
       {
         'williamboman/mason.nvim', opts = {
@@ -736,7 +724,6 @@ require('lazy').setup({
       'williamboman/mason-lspconfig.nvim',
       'WhoIsSethDaniel/mason-tool-installer.nvim',
 
-      -- Useful status updates for LSP.
       { 'j-hui/fidget.nvim', opts = {} },
 
       -- Allows extra capabilities provided by nvim-cmp
@@ -744,7 +731,7 @@ require('lazy').setup({
     },
     config = function()
       vim.api.nvim_create_autocmd('LspAttach', {
-        group = vim.api.nvim_create_augroup('kickstart-lsp-attach', { clear = true }),
+        group = vim.api.nvim_create_augroup('lsp-attach', { clear = true }),
         callback = function(event)
           local map = function(keys, func, desc, mode)
             mode = mode or 'n'
@@ -753,31 +740,13 @@ require('lazy').setup({
 
           map('gd', require('telescope.builtin').lsp_definitions, '[G]oto [D]efinition')
           map('gD', vim.lsp.buf.declaration, '[G]oto [D]eclaration')
-          map('gr', require('telescope.builtin').lsp_references, '[G]oto [R]eferences')
+          map('grr', require('telescope.builtin').lsp_references, '[G]oto [R]eferences')
           map('gI', require('telescope.builtin').lsp_implementations, '[G]oto [I]mplementation')
           map('<leader>D', require('telescope.builtin').lsp_type_definitions, 'Type [D]efinition')
           map('<leader>rn', vim.lsp.buf.rename, '[R]e[n]ame')
-          map('<leader>ca', vim.lsp.buf.code_action, '[C]ode [A]ction', { 'n', 'x' })
-
-          -- This function resolves a difference between neovim nightly (version 0.11) and stable (version 0.10)
-          ---@param client vim.lsp.Client
-          ---@param method vim.lsp.protocol.Method
-          ---@param bufnr? integer some lsp support methods only in specific files
-          ---@return boolean
-          local function client_supports_method(client, method, bufnr)
-            if vim.fn.has 'nvim-0.11' == 1 then
-              return client:supports_method(method, bufnr)
-            else
-              return client.supports_method(method, { bufnr = bufnr })
-            end
-          end
 
           local client = vim.lsp.get_client_by_id(event.data.client_id)
-          -- The following code creates a keymap to toggle inlay hints in your
-          -- code, if the language server you are using supports them
-          --
-          -- This may be unwanted, since they displace some of your code
-          if client and client_supports_method(client, vim.lsp.protocol.Methods.textDocument_inlayHint, event.buf) then
+          if client and client:supports_method(vim.lsp.protocol.Methods.textDocument_inlayHint, event.buf) then
             map('<leader>th', function()
               vim.lsp.inlay_hint.enable(not vim.lsp.inlay_hint.is_enabled { bufnr = event.buf })
             end, '[T]oggle Inlay [H]ints')
@@ -791,123 +760,72 @@ require('lazy').setup({
         severity_sort = true,
         float = { border = 'rounded', source = 'if_many' },
         underline = { severity = vim.diagnostic.severity.ERROR },
-        signs = vim.g.have_nerd_font and {
+        signs = {
           text = {
             [vim.diagnostic.severity.ERROR] = '󰅚 ',
             [vim.diagnostic.severity.WARN] = '󰀪 ',
             [vim.diagnostic.severity.INFO] = '󰋽 ',
             [vim.diagnostic.severity.HINT] = '󰌶 ',
           },
-        } or {},
+        },
         virtual_text = {
           source = 'if_many',
           spacing = 2,
-          format = function(diagnostic)
-            local diagnostic_message = {
-              [vim.diagnostic.severity.ERROR] = diagnostic.message,
-              [vim.diagnostic.severity.WARN] = diagnostic.message,
-              [vim.diagnostic.severity.INFO] = diagnostic.message,
-              [vim.diagnostic.severity.HINT] = diagnostic.message,
-            }
-            return diagnostic_message[diagnostic.severity]
-          end,
         },
       }
 
-      -- LSP servers and clients are able to communicate to each other what features they support.
-      --  By default, Neovim doesn't support everything that is in the LSP specification.
-      --  When you add nvim-cmp, luasnip, etc. Neovim now has *more* capabilities.
-      --  So, we create new capabilities with nvim cmp, and then broadcast that to the servers.
-      local capabilities = vim.lsp.protocol.make_client_capabilities()
-      capabilities = vim.tbl_deep_extend('force', capabilities, require('cmp_nvim_lsp').default_capabilities())
+      vim.lsp.config('*', {
+        capabilities = require('cmp_nvim_lsp').default_capabilities(),
+      })
+      vim.lsp.config('rust_analyzer', {
+        settings = {
+          ['rust-analyzer'] = {
+            cargo = {
+              allFeatures = true,
+            },
+            -- checkOnSave = {
+            --   allFeatures = true,
+            --   command = "clippy",
+            -- },
+          },
+        },
+      })
+      vim.lsp.config('lua_ls', {
+        settings = {
+          Lua = {
+            -- make the language server recognize "vim" global
+            diagnostics = {
+              globals = { 'vim' },
+            },
+          },
+        },
+      })
 
-      local servers = {
-        pyright = {},
-        rust_analyzer = {},
-        lua_ls = {},
-
-        -- Enable it once it will be presented in archlinux repo
-        -- docker_language_server = {},
-
-        -- Banned due to written in TypeScript
-        --
-        -- bashls = {},
-        -- yamlls = {
-        --   yaml = {
-        --     schemas = {
-        --       ["https://raw.githubusercontent.com/yannh/kubernetes-json-schema/master/v1.31.1-standalone-strict/all.json"] = "/*.yaml",
-        --       ["https://json.schemastore.org/github-workflow.json"] = "/.github/workflows/*",
-        --     }
-        --   },
-        -- },
-      }
-
-      -- Ensure the servers and tools above are installed
-      --
       -- To check the current status of installed tools and/or manually install
       -- other tools, you can run
       --    :Mason
       --
       -- `mason` had to be setup earlier: to configure its options see the
       -- `dependencies` table for `nvim-lspconfig` above.
-      --
-      -- You can add other tools here that you want Mason to install
-      -- for you, so that they are available from within Neovim.
-      local ensure_installed = vim.tbl_keys(servers or {})
-      vim.list_extend(ensure_installed, {
-        'stylua', -- Used to format Lua code
-      })
-      require('mason-tool-installer').setup { ensure_installed = ensure_installed }
+      require('mason-tool-installer').setup {
+        ensure_installed = {
+          'pyright',
+          'rust_analyzer',
+          'lua_ls',
+          -- Enable it once it will be presented in archlinux repo
+          -- 'docker_language_server',
+          --
+          -- Banned due to written in TypeScript: bashls, yamlls
 
-      require('mason-lspconfig').setup {
-        ensure_installed = {}, -- explicitly set to an empty table (Kickstart populates installs via mason-tool-installer)
-        automatic_installation = false,
-        handlers = {
-          function(server_name)
-            local server = servers[server_name] or {}
-            -- This handles overriding only values explicitly passed
-            -- by the server configuration above. Useful when disabling
-            -- certain features of an LSP (for example, turning off formatting for ts_ls)
-            server.capabilities = vim.tbl_deep_extend('force', {}, capabilities, server.capabilities or {})
-            require('lspconfig')[server_name].setup(server)
-          end,
-          ["rust_analyzer"] = function()
-            require('lspconfig')["rust_analyzer"].setup({
-              settings = {
-                ["rust-analyzer"] = {
-                  cargo = {
-                    allFeatures = true,
-                  },
-                  -- checkOnSave = {
-                  --   allFeatures = true,
-                  --   command = "clippy",
-                  -- },
-                },
-              },
-            })
-          end,
-          ["lua_ls"] = function()
-            require('lspconfig')["lua_ls"].setup({
-              settings = {
-                Lua = {
-                  -- make the language server recognize "vim" global
-                  diagnostics = {
-                    globals = { "vim" },
-                  },
-                },
-              },
-            })
-          end,
-        }
+          'stylua', -- Used to format Lua code
+          'tree-sitter-cli', -- Used by nvim-treesitter to build parsers
+        },
       }
+      -- Enables (vim.lsp.enable()) everything that is installed via mason
+      require('mason-lspconfig').setup {}
 
-      -- Add other plugins that should be installed system-widely
-      require('lspconfig').clangd.setup({
-        cmd = { "clangd" },
-      })
-      require('lspconfig').gopls.setup({
-        cmd = { "gopls" },
-      })
+      -- Servers that should be installed system-widely
+      vim.lsp.enable({ 'clangd', 'gopls' })
     end,
   },
 
@@ -966,31 +884,23 @@ require('lazy').setup({
       vim.keymap.set('n', 'du', dap.up, { desc = "DAP: Up" })
       vim.keymap.set('n', 'dU', dap.down, { desc = "DAP: Down" })
       vim.keymap.set('n', 'dc', dap.continue, { desc = "DAP: Continue" })
-      vim.keymap.set('n', 'dn', function ()
-        local thread_id = dap.session().thread_id
-        dap.step_over({ threadId = thread_id })
-      end, { desc = "DAP: Step Over / Next" })
-      vim.keymap.set('n', 'ds', function ()
-        local thread_id = dap.session().thread_id
-        dap.step_into({ threadId = thread_id })
-      end, { desc = "DAP: Step Into" })
-      vim.keymap.set('n', 'dr', function ()
-        local thread_id = dap.session().thread_id
-        dap.step_out({ threadId = thread_id })
-      end, { desc = "DAP: Step Out / Return" })
+      -- NOTE: keys should not shadow motions/text objects for d (da, db, dn, dj, ...)
+      vim.keymap.set('n', 'dO', function() dap.step_over() end, { desc = "DAP: Step Over / Next" })
+      vim.keymap.set('n', 'ds', function() dap.step_into() end, { desc = "DAP: Step Into" })
+      vim.keymap.set('n', 'dr', function() dap.step_out() end, { desc = "DAP: Step Out / Return" })
       vim.keymap.set('n', 'dD', function ()
           dap.disconnect()
           -- by some reason events does not work
           dapui.close()
           vim.o.mouse = original_mouse_dap
       end, { desc = "DAP: Detach/Disconnect/Terminate" })
-      vim.keymap.set('n', 'db', dap.toggle_breakpoint, { desc = "DAP: Toggle breakpoint" })
-      vim.keymap.set("n", 'dB', function()
+      vim.keymap.set('n', 'dx', dap.toggle_breakpoint, { desc = "DAP: Toggle breakpoint" })
+      vim.keymap.set("n", 'dX', function()
         dap.set_breakpoint(vim.fn.input("Breakpoint condition: "))
       end, { desc = "DAP: Conditional Breakpoint" })
 
       -- Function written with ChatGPT
-      vim.keymap.set("n", "da", function()
+      vim.keymap.set("n", "dA", function()
         local Job = require("plenary.job")
         local pickers = require("telescope.pickers")
         local finders = require("telescope.finders")
@@ -1113,7 +1023,6 @@ require('lazy').setup({
       'hrsh7th/cmp-nvim-lsp-signature-help',
     },
     config = function()
-      -- See `:help cmp`
       local cmp = require 'cmp'
       local luasnip = require 'luasnip'
       luasnip.config.setup {}
@@ -1159,16 +1068,8 @@ require('lazy').setup({
           ['<CR>'] = cmp.mapping.confirm { select = true },
 
           ['<C-Space>'] = cmp.mapping.complete {},
-
-          -- For more advanced Luasnip keymaps (e.g. selecting choice nodes, expansion) see:
-          --    https://github.com/L3MON4D3/LuaSnip?tab=readme-ov-file#keymaps
         },
         sources = {
-          {
-            name = 'lazydev',
-            -- set group index to 0 to skip loading LuaLS completions as lazydev recommends it
-            group_index = 0,
-          },
           { name = 'nvim_lsp' },
           { name = 'luasnip' },
           { name = 'path' },
@@ -1180,7 +1081,7 @@ require('lazy').setup({
 
   {
     "catppuccin/nvim",
-    priority = 1000, -- Make sure to load this before all the other start plugins.
+    priority = 1000,
     config = function()
       require("catppuccin").setup {
         no_italic = true
@@ -1191,17 +1092,56 @@ require('lazy').setup({
 
   {
     'nvim-treesitter/nvim-treesitter',
+    lazy = false,
     build = ':TSUpdate',
-    -- main = 'nvim-treesitter.configs', -- Sets main module to use for opts
-    opts = {
-      ensure_installed = { 'bash', 'c', 'cmake', 'diff', 'sql', 'python', 'rust', 'lua', 'markdown', 'markdown_inline', 'vim', 'vimdoc' },
-      auto_install = true,
-      highlight = {
-        enable = true,
-        additional_vim_regex_highlighting = { 'ruby' },
-      },
-      indent = { enable = true, disable = { 'ruby' } },
-    },
+    config = function()
+      local ts = require('nvim-treesitter')
+      -- Parsers are built with tree-sitter CLI, which is installed by mason,
+      -- so it is not there yet on the very first start
+      local function can_install()
+        return vim.fn.executable('tree-sitter') == 1
+      end
+      if can_install() then
+        ts.install({ 'bash', 'c', 'cmake', 'diff', 'sql', 'python', 'rust', 'lua', 'markdown', 'markdown_inline', 'vim', 'vimdoc' })
+      end
+
+      local function start(buf, lang)
+        if not vim.api.nvim_buf_is_valid(buf) or not pcall(vim.treesitter.start, buf, lang) then
+          return false
+        end
+        if vim.treesitter.query.get(lang, 'indents') then
+          vim.bo[buf].indentexpr = "v:lua.require'nvim-treesitter'.indentexpr()"
+        end
+        return true
+      end
+
+      -- Concurrent install() of the same parser blocks (vim.wait()) until the first one finishes
+      local installing = {}
+      vim.api.nvim_create_autocmd('FileType', {
+        group = vim.api.nvim_create_augroup('treesitter-start', { clear = true }),
+        callback = function(ev)
+          local lang = vim.treesitter.language.get_lang(ev.match) or ev.match
+          if start(ev.buf, lang) then
+            return
+          end
+          if installing[lang] then
+            table.insert(installing[lang], ev.buf)
+            return
+          end
+          if not can_install() or not vim.list_contains(ts.get_available(), lang) then
+            return
+          end
+          installing[lang] = { ev.buf }
+          ts.install({ lang }):await(vim.schedule_wrap(function()
+            local bufs = installing[lang]
+            installing[lang] = nil
+            for _, buf in ipairs(bufs) do
+              start(buf, lang)
+            end
+          end))
+        end,
+      })
+    end,
   },
 
   {
@@ -1313,24 +1253,8 @@ require('lazy').setup({
       { "<leader>ad", "<cmd>ClaudeCodeDiffDeny<cr>", desc = "Deny diff" },
     },
   },
-}, {
-  ui = {
-    icons = vim.g.have_nerd_font and {} or {
-      cmd = '⌘',
-      config = '🛠',
-      event = '📅',
-      ft = '📂',
-      init = '⚙',
-      keys = '🗝',
-      plugin = '🔌',
-      runtime = '💻',
-      require = '🌙',
-      source = '📄',
-      start = '🚀',
-      task = '📌',
-      lazy = '💤 ',
-    },
-  },
 })
+
+vim.keymap.set('n', '<leader>U', '<cmd>Lazy sync<CR><cmd>MasonToolsUpdate<CR>', { desc = 'Update plugins (Lazy sync) and mason tools' })
 
 -- vim: ts=2 sts=2 sw=2 et
