@@ -740,11 +740,10 @@ require('lazy').setup({
 
           map('gd', require('telescope.builtin').lsp_definitions, '[G]oto [D]efinition')
           map('gD', vim.lsp.buf.declaration, '[G]oto [D]eclaration')
-          map('gr', require('telescope.builtin').lsp_references, '[G]oto [R]eferences')
+          map('grr', require('telescope.builtin').lsp_references, '[G]oto [R]eferences')
           map('gI', require('telescope.builtin').lsp_implementations, '[G]oto [I]mplementation')
           map('<leader>D', require('telescope.builtin').lsp_type_definitions, 'Type [D]efinition')
           map('<leader>rn', vim.lsp.buf.rename, '[R]e[n]ame')
-          map('<leader>ca', vim.lsp.buf.code_action, '[C]ode [A]ction', { 'n', 'x' })
 
           local client = vim.lsp.get_client_by_id(event.data.client_id)
           if client and client:supports_method(vim.lsp.protocol.Methods.textDocument_inlayHint, event.buf) then
@@ -885,31 +884,23 @@ require('lazy').setup({
       vim.keymap.set('n', 'du', dap.up, { desc = "DAP: Up" })
       vim.keymap.set('n', 'dU', dap.down, { desc = "DAP: Down" })
       vim.keymap.set('n', 'dc', dap.continue, { desc = "DAP: Continue" })
-      vim.keymap.set('n', 'dn', function ()
-        local thread_id = dap.session().thread_id
-        dap.step_over({ threadId = thread_id })
-      end, { desc = "DAP: Step Over / Next" })
-      vim.keymap.set('n', 'ds', function ()
-        local thread_id = dap.session().thread_id
-        dap.step_into({ threadId = thread_id })
-      end, { desc = "DAP: Step Into" })
-      vim.keymap.set('n', 'dr', function ()
-        local thread_id = dap.session().thread_id
-        dap.step_out({ threadId = thread_id })
-      end, { desc = "DAP: Step Out / Return" })
+      -- NOTE: keys should not shadow motions/text objects for d (da, db, dn, dj, ...)
+      vim.keymap.set('n', 'dO', function() dap.step_over() end, { desc = "DAP: Step Over / Next" })
+      vim.keymap.set('n', 'ds', function() dap.step_into() end, { desc = "DAP: Step Into" })
+      vim.keymap.set('n', 'dr', function() dap.step_out() end, { desc = "DAP: Step Out / Return" })
       vim.keymap.set('n', 'dD', function ()
           dap.disconnect()
           -- by some reason events does not work
           dapui.close()
           vim.o.mouse = original_mouse_dap
       end, { desc = "DAP: Detach/Disconnect/Terminate" })
-      vim.keymap.set('n', 'db', dap.toggle_breakpoint, { desc = "DAP: Toggle breakpoint" })
-      vim.keymap.set("n", 'dB', function()
+      vim.keymap.set('n', 'dx', dap.toggle_breakpoint, { desc = "DAP: Toggle breakpoint" })
+      vim.keymap.set("n", 'dX', function()
         dap.set_breakpoint(vim.fn.input("Breakpoint condition: "))
       end, { desc = "DAP: Conditional Breakpoint" })
 
       -- Function written with ChatGPT
-      vim.keymap.set("n", "da", function()
+      vim.keymap.set("n", "dA", function()
         local Job = require("plenary.job")
         local pickers = require("telescope.pickers")
         local finders = require("telescope.finders")
