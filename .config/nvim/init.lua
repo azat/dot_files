@@ -230,8 +230,11 @@ vim.keymap.set('n', 'gh', smart_switch, { desc = 'Smart source/header or test fi
 -- [[ Review of topic branches ]]
 --
 -- :Review [ref] pins merge-base(HEAD, ref) as the base for gitsigns (signs,
--- hunk navigation, quickfix) and for the pickers below, :Review! resets it
--- back to the index. Pickers start the review implicitly.
+-- hunk navigation) and for the pickers below, :Review! resets it back to the
+-- index. Pickers start the review implicitly.
+--
+-- The changes are base..worktree, or base..head once narrowed down to a
+-- commit (gitsigns cannot do the latter, so it still compares with worktree).
 local function git(args, cwd)
   local res = vim.system(vim.list_extend({ 'git' }, args), { cwd = cwd, text = true }):wait()
   if res.code ~= 0 then
@@ -240,8 +243,8 @@ local function git(args, cwd)
   return vim.trim(res.stdout)
 end
 
-local function review_set(base, label)
-  review.base, review.label = base, label
+local function review_set(base, head, label)
+  review.base, review.head, review.label = base, head, label
   require('gitsigns').change_base(base, true)
   vim.cmd.redrawstatus { bang = true }
 end
@@ -272,29 +275,61 @@ local function review_start(ref)
     return
   end
   review.dir, review.root = dir, base
-  review_set(base, ref)
+  review_set(base, nil, ref)
 end
 
 local function review_reset()
   review.dir, review.root = nil, nil
-  review_set(nil, nil)
+  review_set(nil, nil, nil)
 end
 
-local function review_base()
+-- Revisions for git diff
+local function review_range()
   if not review.base then
     review_start()
   end
-  return review.base
+  if review.base then
+    return { review.base, review.head }
+  end
+end
+
+local function review_hunks(range)
+  local hunks, file, header = {}, nil, false
+  local patch = git(vim.list_extend({
+    '-c', 'core.quotePath=false', 'diff', '--no-renames', '-U0', '--no-color', '--diff-filter=d', '--src-prefix=a/', '--dst-prefix=b/',
+  }, range), review.dir) or ''
+  -- The header of the file diff cannot be confused with the content, since
+  -- the latter is always prefixed. Paths with spaces have a trailing tab.
+  for line in vim.gsplit(patch, '\n', { plain = true }) do
+    if vim.startswith(line, 'diff --git ') then
+      header = true
+    elseif header and vim.startswith(line, '+++ b/') then
+      file = line:sub(7):gsub('\t$', '')
+    elseif vim.startswith(line, '@@ ') then
+      header = false
+      table.insert(hunks, { file = file, lnum = math.max(tonumber(line:match('^@@ %S+ %+(%d+)')), 1), text = line })
+    end
+  end
+  return hunks
+end
+
+local function review_shortstat(range)
+  return git(vim.list_extend({ 'diff', '--shortstat' }, range), review.dir) or ''
+end
+
+local function review_quickfix(title, items, vertical)
+  vim.fn.setqflist({}, ' ', { title = 'Review ' .. review.label .. ': ' .. title, items = items })
+  vim.cmd(vertical and 'vertical copen 60' or 'copen')
 end
 
 -- diff --stat and the list of changed files at once
 local function review_files()
-  local base = review_base()
-  if not base then
+  local range = review_range()
+  if not range then
     return
   end
   local dir = review.dir
-  local diff = 'git diff --no-renames ' .. base
+  local diff = 'git diff --no-renames ' .. table.concat(range, ' ')
   local actions = { ['ctrl-t'] = 'tab split', ['ctrl-x'] = 'split', ['ctrl-v'] = 'vsplit' }
   vim.fn['fzf#run'](vim.fn['fzf#wrap']({
     source = diff .. ' --numstat',
@@ -314,7 +349,7 @@ local function review_files()
     end,
     options = {
       '--multi', '--prompt', 'ReviewFiles> ',
-      '--header', git({ 'diff', '--shortstat', base }, dir) or '',
+      '--header', review_shortstat(range),
       '--delimiter', '\t', '--nth', '3..',
       '--expect', 'ctrl-t,ctrl-x,ctrl-v',
       '--preview', diff .. ' --color=always -- {3}',
@@ -325,43 +360,43 @@ end
 -- The same as review_files(), but as a persistent list (quickfix), each file
 -- points to its first hunk
 local function review_list(vertical)
-  local base = review_base()
-  if not base then
+  local range = review_range()
+  if not range then
     return
   end
   local dir = review.dir
-  local diff = { '-c', 'core.quotePath=false', 'diff', '--no-renames' }
 
-  local first_hunk, file, header = {}, nil, false
-  local patch = git(vim.list_extend(vim.list_slice(diff), { '-U0', '--no-color', '--diff-filter=d', '--src-prefix=a/', '--dst-prefix=b/', base }), dir) or ''
-  for line in vim.gsplit(patch, '\n', { plain = true }) do
-    if vim.startswith(line, 'diff --git ') then
-      header = true
-    elseif header and vim.startswith(line, '+++ b/') then
-      file = line:sub(7):gsub('\t$', '')
-    elseif header and vim.startswith(line, '@@ ') then
-      first_hunk[file] = tonumber(line:match('^@@ %S+ %+(%d+)'))
-      header = false
-    end
+  local first_hunk = {}
+  for _, hunk in ipairs(review_hunks(range)) do
+    first_hunk[hunk.file] = first_hunk[hunk.file] or hunk.lnum
   end
 
   local items = {}
-  local numstat = git(vim.list_extend(vim.list_slice(diff), { '--numstat', base }), dir) or ''
+  local numstat = git(vim.list_extend({ '-c', 'core.quotePath=false', 'diff', '--no-renames', '--numstat' }, range), dir) or ''
   for line in vim.gsplit(numstat, '\n', { plain = true, trimempty = true }) do
     local added, deleted, path = line:match('^(%S+)\t(%S+)\t(.*)$')
     local stat = added == '-' and 'binary' or ('+' .. added .. ' -' .. deleted)
     if vim.uv.fs_stat(dir .. '/' .. path) then
-      table.insert(items, { filename = dir .. '/' .. path, lnum = math.max(first_hunk[path] or 1, 1), text = stat })
+      table.insert(items, { filename = dir .. '/' .. path, lnum = first_hunk[path] or 1, text = stat })
     else
       table.insert(items, { text = path .. ' (deleted) ' .. stat })
     end
   end
+  review_quickfix(review_shortstat(range), items, vertical)
+end
 
-  vim.fn.setqflist({}, ' ', {
-    title = 'Review ' .. review.label .. ': ' .. (git({ 'diff', '--shortstat', base }, dir) or ''),
-    items = items,
-  })
-  vim.cmd(vertical and 'vertical copen 60' or 'copen')
+local function review_list_hunks()
+  local range = review_range()
+  if not range then
+    return
+  end
+  local items = {}
+  for _, hunk in ipairs(review_hunks(range)) do
+    if vim.uv.fs_stat(review.dir .. '/' .. hunk.file) then
+      table.insert(items, { filename = review.dir .. '/' .. hunk.file, lnum = hunk.lnum, text = hunk.text })
+    end
+  end
+  review_quickfix(#items .. ' hunks', items)
 end
 
 local function review_grep(command, options, bang)
@@ -373,20 +408,19 @@ local function review_grep(command, options, bang)
 end
 
 local function review_grep_files(query, bang)
-  local base = review_base()
-  if not base then
+  local range = review_range()
+  if not range then
     return
   end
   review_grep(
-    'git diff -z --name-only --no-renames --diff-filter=d ' .. base
+    'git diff -z --name-only --no-renames --diff-filter=d ' .. table.concat(range, ' ')
       .. ' | xargs -0 -r git grep --line-number --color=always -e ' .. vim.fn['fzf#shellescape'](query) .. ' --',
     { '--prompt', 'ReviewGrep> ' },
     bang
   )
 end
 
--- The header of the file diff cannot be confused with the content, since the
--- latter is always prefixed. Paths with spaces have a trailing tab.
+-- The same parsing as in review_hunks()
 local review_added_awk = [[
 /^diff --git / { header = 1; next }
 header && /^\+\+\+ b\// { file = substr($0, 7); sub(/\t$/, "", file); next }
@@ -395,21 +429,21 @@ header && /^\+\+\+ b\// { file = substr($0, 7); sub(/\t$/, "", file); next }
 ]]
 
 local function review_grep_added(query, bang)
-  local base = review_base()
-  if not base then
+  local range = review_range()
+  if not range then
     return
   end
   review_grep(
-    'git -c core.quotePath=false diff -U0 --no-color --no-renames --diff-filter=d --src-prefix=a/ --dst-prefix=b/ ' .. base
+    'git -c core.quotePath=false diff -U0 --no-color --no-renames --diff-filter=d --src-prefix=a/ --dst-prefix=b/ ' .. table.concat(range, ' ')
       .. ' | awk ' .. vim.fn['fzf#shellescape'](review_added_awk),
     { '--prompt', 'ReviewAdded> ', '--query', query },
     bang
   )
 end
 
--- Narrow the review down to the changes since the selected commit (inclusive)
+-- Narrow the review down to the selected commit
 local function review_commits()
-  if not review_base() then
+  if not review_range() then
     return
   end
   local dir = review.dir
@@ -418,12 +452,13 @@ local function review_commits()
     dir = dir,
     sink = function(line)
       local commit = line:match('^%x+')
-      local base, err = git({ 'rev-parse', '--verify', commit .. '^' }, dir)
-      if not base then
+      local revs, err = git({ 'rev-parse', commit .. '^', commit }, dir)
+      if not revs then
         vim.notify('Review: ' .. err, vim.log.levels.ERROR)
         return
       end
-      review_set(base, commit .. '^')
+      local base, head = unpack(vim.split(revs, '\n'))
+      review_set(base, head, commit)
     end,
     options = {
       '--ansi', '--no-sort', '--prompt', 'ReviewCommits> ',
@@ -470,11 +505,7 @@ vim.keymap.set('n', '<leader>gL', '<cmd>vertical ReviewList<CR>', { desc = 'Revi
 vim.keymap.set('n', '<leader>gg', '<cmd>ReviewGrep<CR>', { desc = 'Review: grep current word in changed files' })
 vim.keymap.set('n', '<leader>ga', '<cmd>ReviewAdded<CR>', { desc = 'Review: search added lines' })
 vim.keymap.set('n', '<leader>gc', '<cmd>ReviewCommits<CR>', { desc = 'Review: narrow down to commit' })
-vim.keymap.set('n', '<leader>gq', function()
-  if review_base() then
-    require('gitsigns').setqflist('all')
-  end
-end, { desc = 'Review: hunks to quickfix' })
+vim.keymap.set('n', '<leader>gq', review_list_hunks, { desc = 'Review: hunks to quickfix' })
 
 
 
