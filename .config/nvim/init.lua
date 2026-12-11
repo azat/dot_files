@@ -22,25 +22,40 @@ vim.opt.wildmenu = true
 vim.opt.laststatus = 2
 vim.opt.updatetime = 250
 
--- Current namespace/class/function (treesitter-based, no extra plugins)
+-- Current namespace/class/function
+local ts_context_types = { 'namespace', 'class', 'struct', 'impl_item', 'mod_item', 'function', 'method' }
+-- The first line of the node is the whole signature, keep only the name
+local function ts_context_name(node)
+  local row, col = node:start()
+  local line = vim.api.nvim_buf_get_lines(0, row, row + 1, false)[1] or ''
+  return (vim.trim(line:sub(col + 1))
+    :gsub('%(.*$', '')      -- arguments
+    :gsub('%s:[^:].*$', '') -- base classes (but not Foo::bar)
+    :gsub('[%s{]+$', '')
+    :gsub('^.*[%s%*&]', '') -- return type, keywords
+  )
+end
 function _G.ts_statusline_context()
-  local ok, ts_statusline = pcall(require, 'nvim-treesitter.statusline')
+  local ok, node = pcall(vim.treesitter.get_node)
   if not ok then
     return ''
   end
-  return ts_statusline.statusline {
-    indicator_size = 80,
-    type_patterns = { 'namespace', 'class', 'struct', 'impl_item', 'mod_item', 'function', 'method' },
-    -- The node text is the whole signature, keep only the name
-    transform_fn = function(line)
-      return (line
-        :gsub('%(.*$', '')      -- arguments
-        :gsub('%s:[^:].*$', '') -- base classes (but not Foo::bar)
-        :gsub('[%s{]+$', '')
-        :gsub('^.*[%s%*&]', '') -- return type, keywords
-      )
-    end,
-  } or ''
+  local names = {}
+  while node do
+    local type = node:type()
+    for _, pattern in ipairs(ts_context_types) do
+      if type:find(pattern) then
+        local name = ts_context_name(node)
+        if name ~= '' then
+          table.insert(names, 1, name)
+        end
+        break
+      end
+    end
+    node = node:parent()
+  end
+  local context = table.concat(names, ' -> ')
+  return #context > 80 and '...' .. context:sub(-80) or context
 end
 
 -- Statusline colors have to be derived from the active colorscheme:
@@ -96,10 +111,6 @@ vim.cmd([[
 ]])
 vim.opt.hidden = true
 vim.g.editorconfig = false
-
-if vim.fn.exists('+pastetoggle') == 1 then
-  vim.opt.pastetoggle = '<leader>p'
-end
 
 -- FIXME: move to the TS section
 vim.wo.foldmethod = 'expr'
@@ -190,7 +201,7 @@ local function smart_switch()
   local fname = vim.api.nvim_buf_get_name(0)
 
   if ft == 'c' or ft == 'cpp' or ft == 'objc' or ft == 'objcpp' then
-    vim.cmd('ClangdSwitchSourceHeader')
+    vim.cmd('LspClangdSwitchSourceHeader')
     return
   end
 
@@ -600,7 +611,7 @@ require('lazy').setup({
   { -- Fuzzy Finder (files, lsp, etc)
     'nvim-telescope/telescope.nvim',
     event = 'VimEnter',
-    branch = '0.2.2',
+    tag = 'v0.2.2',
     dependencies = {
       'nvim-lua/plenary.nvim',
       { -- If encountering errors, see telescope-fzf-native README for installation instructions
@@ -726,7 +737,6 @@ require('lazy').setup({
   {
     -- Main LSP Configuration
     'neovim/nvim-lspconfig',
-    version = 'v1.*',
     dependencies = {
       {
         'williamboman/mason.nvim', opts = {
@@ -814,100 +824,58 @@ require('lazy').setup({
         },
       }
 
-      -- LSP servers and clients are able to communicate to each other what features they support.
-      --  By default, Neovim doesn't support everything that is in the LSP specification.
-      --  When you add nvim-cmp, luasnip, etc. Neovim now has *more* capabilities.
-      --  So, we create new capabilities with nvim cmp, and then broadcast that to the servers.
-      local capabilities = vim.lsp.protocol.make_client_capabilities()
-      capabilities = vim.tbl_deep_extend('force', capabilities, require('cmp_nvim_lsp').default_capabilities())
+      vim.lsp.config('*', {
+        capabilities = require('cmp_nvim_lsp').default_capabilities(),
+      })
+      vim.lsp.config('rust_analyzer', {
+        settings = {
+          ['rust-analyzer'] = {
+            cargo = {
+              allFeatures = true,
+            },
+            -- checkOnSave = {
+            --   allFeatures = true,
+            --   command = "clippy",
+            -- },
+          },
+        },
+      })
+      vim.lsp.config('lua_ls', {
+        settings = {
+          Lua = {
+            -- make the language server recognize "vim" global
+            diagnostics = {
+              globals = { 'vim' },
+            },
+          },
+        },
+      })
 
-      local servers = {
-        pyright = {},
-        rust_analyzer = {},
-        lua_ls = {},
-
-        -- Enable it once it will be presented in archlinux repo
-        -- docker_language_server = {},
-
-        -- Banned due to written in TypeScript
-        --
-        -- bashls = {},
-        -- yamlls = {
-        --   yaml = {
-        --     schemas = {
-        --       ["https://raw.githubusercontent.com/yannh/kubernetes-json-schema/master/v1.31.1-standalone-strict/all.json"] = "/*.yaml",
-        --       ["https://json.schemastore.org/github-workflow.json"] = "/.github/workflows/*",
-        --     }
-        --   },
-        -- },
-      }
-
-      -- Ensure the servers and tools above are installed
-      --
       -- To check the current status of installed tools and/or manually install
       -- other tools, you can run
       --    :Mason
       --
       -- `mason` had to be setup earlier: to configure its options see the
       -- `dependencies` table for `nvim-lspconfig` above.
-      --
-      -- You can add other tools here that you want Mason to install
-      -- for you, so that they are available from within Neovim.
-      local ensure_installed = vim.tbl_keys(servers or {})
-      vim.list_extend(ensure_installed, {
-        'stylua', -- Used to format Lua code
-      })
-      require('mason-tool-installer').setup { ensure_installed = ensure_installed }
+      require('mason-tool-installer').setup {
+        ensure_installed = {
+          'pyright',
+          'rust_analyzer',
+          'lua_ls',
+          -- Enable it once it will be presented in archlinux repo
+          -- 'docker_language_server',
+          --
+          -- Banned due to written in TypeScript: bashls, yamlls
 
-      require('mason-lspconfig').setup {
-        ensure_installed = {}, -- explicitly set to an empty table (Kickstart populates installs via mason-tool-installer)
-        automatic_installation = false,
-        handlers = {
-          function(server_name)
-            local server = servers[server_name] or {}
-            -- This handles overriding only values explicitly passed
-            -- by the server configuration above. Useful when disabling
-            -- certain features of an LSP (for example, turning off formatting for ts_ls)
-            server.capabilities = vim.tbl_deep_extend('force', {}, capabilities, server.capabilities or {})
-            require('lspconfig')[server_name].setup(server)
-          end,
-          ["rust_analyzer"] = function()
-            require('lspconfig')["rust_analyzer"].setup({
-              settings = {
-                ["rust-analyzer"] = {
-                  cargo = {
-                    allFeatures = true,
-                  },
-                  -- checkOnSave = {
-                  --   allFeatures = true,
-                  --   command = "clippy",
-                  -- },
-                },
-              },
-            })
-          end,
-          ["lua_ls"] = function()
-            require('lspconfig')["lua_ls"].setup({
-              settings = {
-                Lua = {
-                  -- make the language server recognize "vim" global
-                  diagnostics = {
-                    globals = { "vim" },
-                  },
-                },
-              },
-            })
-          end,
-        }
+          'stylua', -- Used to format Lua code
+          'tree-sitter-cli', -- Used by nvim-treesitter to build parsers
+        },
       }
+      -- Enables (vim.lsp.enable()) everything that is installed via mason
+      require('mason-lspconfig').setup {}
 
-      -- Add other plugins that should be installed system-widely
-      require('lspconfig').clangd.setup({
-        cmd = { "clangd" },
-      })
-      require('lspconfig').gopls.setup({
-        cmd = { "gopls" },
-      })
+      -- Servers that should be installed system-widely
+      vim.lsp.enable({ 'clangd', 'gopls' })
     end,
   },
 
@@ -1164,11 +1132,6 @@ require('lazy').setup({
           --    https://github.com/L3MON4D3/LuaSnip?tab=readme-ov-file#keymaps
         },
         sources = {
-          {
-            name = 'lazydev',
-            -- set group index to 0 to skip loading LuaLS completions as lazydev recommends it
-            group_index = 0,
-          },
           { name = 'nvim_lsp' },
           { name = 'luasnip' },
           { name = 'path' },
@@ -1191,17 +1154,56 @@ require('lazy').setup({
 
   {
     'nvim-treesitter/nvim-treesitter',
+    lazy = false,
     build = ':TSUpdate',
-    -- main = 'nvim-treesitter.configs', -- Sets main module to use for opts
-    opts = {
-      ensure_installed = { 'bash', 'c', 'cmake', 'diff', 'sql', 'python', 'rust', 'lua', 'markdown', 'markdown_inline', 'vim', 'vimdoc' },
-      auto_install = true,
-      highlight = {
-        enable = true,
-        additional_vim_regex_highlighting = { 'ruby' },
-      },
-      indent = { enable = true, disable = { 'ruby' } },
-    },
+    config = function()
+      local ts = require('nvim-treesitter')
+      -- Parsers are built with tree-sitter CLI, which is installed by mason,
+      -- so it is not there yet on the very first start
+      local function can_install()
+        return vim.fn.executable('tree-sitter') == 1
+      end
+      if can_install() then
+        ts.install({ 'bash', 'c', 'cmake', 'diff', 'sql', 'python', 'rust', 'lua', 'markdown', 'markdown_inline', 'vim', 'vimdoc' })
+      end
+
+      local function start(buf, lang)
+        if not vim.api.nvim_buf_is_valid(buf) or not pcall(vim.treesitter.start, buf, lang) then
+          return false
+        end
+        if vim.treesitter.query.get(lang, 'indents') then
+          vim.bo[buf].indentexpr = "v:lua.require'nvim-treesitter'.indentexpr()"
+        end
+        return true
+      end
+
+      -- Concurrent install() of the same parser blocks (vim.wait()) until the first one finishes
+      local installing = {}
+      vim.api.nvim_create_autocmd('FileType', {
+        group = vim.api.nvim_create_augroup('treesitter-start', { clear = true }),
+        callback = function(ev)
+          local lang = vim.treesitter.language.get_lang(ev.match) or ev.match
+          if start(ev.buf, lang) then
+            return
+          end
+          if installing[lang] then
+            table.insert(installing[lang], ev.buf)
+            return
+          end
+          if not can_install() or not vim.list_contains(ts.get_available(), lang) then
+            return
+          end
+          installing[lang] = { ev.buf }
+          ts.install({ lang }):await(vim.schedule_wrap(function()
+            local bufs = installing[lang]
+            installing[lang] = nil
+            for _, buf in ipairs(bufs) do
+              start(buf, lang)
+            end
+          end))
+        end,
+      })
+    end,
   },
 
   {
