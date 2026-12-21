@@ -227,7 +227,7 @@ vim.keymap.set('n', 'gh', smart_switch, { desc = 'Smart source/header or test fi
 --
 -- :Review [ref] pins merge-base(HEAD, ref) as the base for gitsigns (signs,
 -- hunk navigation) and for the pickers below, :Review! resets it back to the
--- index. Pickers start the review implicitly.
+-- index. Without a review the pickers show unstaged changes.
 --
 -- The changes are base..worktree, or base..head once narrowed down to a
 -- commit (gitsigns cannot do the latter, so it still compares with worktree).
@@ -239,16 +239,55 @@ local function git(args, cwd)
   return vim.trim(res.stdout)
 end
 
+-- The base makes sense only for the repository of the review, while gitsigns
+-- can change it either for the current buffer or for all of them, and the
+-- latter fails on buffers from other repositories (i.e. submodules).
+local function review_sync_buffer(buf)
+  local status = vim.b[buf].gitsigns_status_dict
+  -- The summary of hunks is there only once the buffer is attached
+  if vim.bo[buf].buftype ~= '' or not status or status.added == nil then
+    return
+  end
+  local base = status.root == review.dir and review.base or nil
+  if vim.b[buf].review_base == base then
+    return
+  end
+  vim.b[buf].review_base = base
+  vim.api.nvim_buf_call(buf, function()
+    require('gitsigns').change_base(base, false, function() end)
+  end)
+end
+vim.api.nvim_create_autocmd('User', {
+  pattern = 'GitSignsUpdate',
+  callback = function(args)
+    -- There is no buffer for the updates of the HEAD of cwd
+    if args.data then
+      review_sync_buffer(args.data.buffer)
+    end
+  end,
+})
+
 local function review_set(base, head, label)
   review.base, review.head, review.label = base, head, label
-  require('gitsigns').change_base(base, true)
+  for _, buf in ipairs(vim.api.nvim_list_bufs()) do
+    if vim.api.nvim_buf_is_loaded(buf) then
+      review_sync_buffer(buf)
+    end
+  end
   vim.cmd.redrawstatus { bang = true }
 end
 
-local function review_start(ref)
+local function review_toplevel()
   local dir, err = git({ 'rev-parse', '--show-toplevel' })
   if not dir then
     vim.notify(err, vim.log.levels.ERROR)
+  end
+  return dir
+end
+
+local function review_start(ref)
+  local dir = review_toplevel()
+  if not dir then
     return
   end
   if not ref or ref == '' then
@@ -264,8 +303,7 @@ local function review_start(ref)
       return
     end
   end
-  local base
-  base, err = git({ 'merge-base', 'HEAD', ref }, dir)
+  local base, err = git({ 'merge-base', 'HEAD', ref }, dir)
   if not base then
     vim.notify('Review: ' .. (err ~= '' and err or 'no merge base with ' .. ref), vim.log.levels.ERROR)
     return
@@ -279,12 +317,12 @@ local function review_reset()
   review_set(nil, nil, nil)
 end
 
--- Revisions for git diff
+-- Revisions for git diff (none without a review, i.e. unstaged changes)
 local function review_range()
   if not review.base then
-    review_start()
+    review.dir = review_toplevel()
   end
-  if review.base then
+  if review.dir then
     return { review.base, review.head }
   end
 end
@@ -314,7 +352,7 @@ local function review_shortstat(range)
 end
 
 local function review_quickfix(title, items, vertical)
-  vim.fn.setqflist({}, ' ', { title = 'Review ' .. review.label .. ': ' .. title, items = items })
+  vim.fn.setqflist({}, ' ', { title = 'Review ' .. (review.label or 'unstaged') .. ': ' .. title, items = items })
   vim.cmd(vertical and 'vertical copen 60' or 'copen')
 end
 
@@ -456,7 +494,7 @@ local function review_panel()
       return
     end
   end
-  gitsigns.diff(table.concat(range, '..'))
+  gitsigns.diff(#range > 0 and table.concat(range, '..') or nil)
 end
 
 local function review_grep(command, options, bang)
@@ -503,7 +541,10 @@ end
 
 -- Narrow the review down to the selected commit
 local function review_commits()
-  if not review_range() then
+  if not review.base then
+    review_start()
+  end
+  if not review.base then
     return
   end
   local dir = review.dir
