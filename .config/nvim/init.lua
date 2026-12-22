@@ -229,6 +229,9 @@ vim.keymap.set('n', 'gh', smart_switch, { desc = 'Smart source/header or test fi
 -- hunk navigation) and for the pickers below, :Review! resets it back to the
 -- index. Without a review the pickers show unstaged changes.
 --
+-- :ReviewStaged is the review of the index (HEAD..index), gitsigns is left as
+-- is for it, since it already has signs for staged hunks.
+--
 -- The changes are base..worktree, or base..head once narrowed down to a
 -- commit (gitsigns cannot do the latter, so it still compares with worktree).
 local function git(args, cwd)
@@ -267,8 +270,8 @@ vim.api.nvim_create_autocmd('User', {
   end,
 })
 
-local function review_set(base, head, label)
-  review.base, review.head, review.label = base, head, label
+local function review_set(base, head, label, staged)
+  review.base, review.head, review.label, review.staged = base, head, label, staged
   for _, buf in ipairs(vim.api.nvim_list_bufs()) do
     if vim.api.nvim_buf_is_loaded(buf) then
       review_sync_buffer(buf)
@@ -317,13 +320,18 @@ local function review_reset()
   review_set(nil, nil, nil)
 end
 
--- Revisions for git diff (none without a review, i.e. unstaged changes)
+local function review_start_staged()
+  review_reset()
+  review_set(nil, nil, 'staged', true)
+end
+
+-- Arguments for git diff (none without a review, i.e. unstaged changes)
 local function review_range()
   if not review.base then
     review.dir = review_toplevel()
   end
   if review.dir then
-    return { review.base, review.head }
+    return review.staged and { '--cached' } or { review.base, review.head }
   end
 end
 
@@ -434,13 +442,18 @@ local function review_list_hunks()
 end
 
 -- Revision buffers are not files (no LSP), so the worktree is preferred for
--- the right side of the diff. Once narrowed down to a commit this is possible
--- only if the files have not been changed since.
+-- the right side of the diff. Once narrowed down to a commit, or for staged
+-- changes, this is possible only if the files have not been changed since.
 local function review_head_in_worktree(paths)
-  if not review.head then
+  if not review.head and not review.staged then
     return true
   end
-  return git(vim.list_extend({ '--literal-pathspecs', 'diff', '--quiet', review.head, '--' }, paths), review.dir) ~= nil
+  local args = { '--literal-pathspecs', 'diff', '--quiet' }
+  if review.head then
+    table.insert(args, review.head)
+  end
+  table.insert(args, '--')
+  return git(vim.list_extend(args, paths), review.dir) ~= nil
 end
 
 -- Side-by-side diff of the current file (toggle). If both sides have to be
@@ -463,12 +476,16 @@ local function review_diff()
 
   local gitsigns = require('gitsigns')
   local base, head = review.base, review.head
+  if review.staged then
+    base, head = 'HEAD', ''
+  end
   if review_head_in_worktree({ vim.api.nvim_buf_get_name(0) }) then
     gitsigns.diffthis(base, { vertical = true })
     return
   end
-  gitsigns.show(head .. ':%', { open = 'tabnew' }, function(err)
-    if not err then
+  gitsigns.show(head .. ':%', { open = 'tabnew' }, function()
+    -- It fails silently if the buffer is not attached
+    if vim.startswith(vim.api.nvim_buf_get_name(0), 'gitsigns://') then
       vim.t.review_diff = true
       gitsigns.diffthis(base, { vertical = true })
     end
@@ -494,7 +511,8 @@ local function review_panel()
       return
     end
   end
-  gitsigns.diff(#range > 0 and table.concat(range, '..') or nil)
+  -- The default one is HEAD..worktree, with staged and unstaged sections
+  gitsigns.diff(review.base and table.concat(range, '..') or nil)
 end
 
 local function review_grep(command, options, bang)
@@ -585,6 +603,7 @@ end, {
     end, vim.split(refs, '\n', { trimempty = true }))
   end,
 })
+vim.api.nvim_create_user_command('ReviewStaged', review_start_staged, { desc = 'Review: start for staged changes' })
 vim.api.nvim_create_user_command('ReviewFiles', review_files, { desc = 'Review: changed files' })
 vim.api.nvim_create_user_command('ReviewList', function(opts)
   review_list(opts.smods.vertical)
@@ -601,6 +620,7 @@ vim.api.nvim_create_user_command('ReviewCommits', review_commits, { desc = 'Revi
 
 vim.keymap.set('n', '<leader>gr', '<cmd>Review<CR>', { desc = 'Review: start against default base' })
 vim.keymap.set('n', '<leader>gb', ':Review ', { desc = 'Review: start against a ref' })
+vim.keymap.set('n', '<leader>gs', '<cmd>ReviewStaged<CR>', { desc = 'Review: start for staged changes' })
 vim.keymap.set('n', '<leader>gR', '<cmd>Review!<CR>', { desc = 'Review: reset' })
 vim.keymap.set('n', '<leader>gf', '<cmd>ReviewFiles<CR>', { desc = 'Review: changed files' })
 vim.keymap.set('n', '<leader>gl', '<cmd>ReviewList<CR>', { desc = 'Review: changed files in quickfix' })
@@ -1287,7 +1307,7 @@ require('lazy').setup({
             if vim.wo.diff then
               vim.cmd.normal { key, bang = true }
             else
-              gitsigns.nav_hunk(direction)
+              gitsigns.nav_hunk(direction, { target = review.staged and 'staged' or nil })
             end
           end, direction .. ' hunk')
         end
